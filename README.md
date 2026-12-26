@@ -1,278 +1,126 @@
 # SrcLawyer
 
-Static analysis engine that derives privacy policy documentation directly from source code, and keeps it in sync as the code changes.
+A CLI and GitHub Action that derives a privacy policy draft from what your source code actually collects, and flags when the code drifts from it.
 
-> **Beta.** The CLI (`init`, `scan`), the Layer 1 static analysis engine, and markdown privacy policy generation all work today. JavaScript/TypeScript (Express, Next.js) is the most tested path; Python (Flask) is newer, with FastAPI and Django explicitly detected and flagged as unsupported rather than silently skipped — see [Supported languages and frameworks](#supported-languages-and-frameworks) and [Known gaps](#known-gaps) below. Optional AI-assisted review of ambiguous findings (Layer 2) is available as an advanced option with your own Anthropic API key — see [AI-assisted review](#ai-assisted-review-advanced) below; a hosted tier that needs no key is planned but not yet available.
->
-> SrcLawyer runs when you ask it to: `scan` and `update` on your machine, `check` locally or in CI, and the GitHub Action's drift check on pull requests and on a schedule. All of this is free during the beta.
+> **Beta (v0.10.0).** Free during the beta. Output is a starting draft, not legal advice.
 
-## Usage
+## The problem
 
-No install needed for a first try — `npx` fetches and runs the latest version on demand:
+Privacy policies are written once and then the code keeps changing. A new analytics SDK or a new signup field can start collecting personal data that the published policy never mentions. Small teams rarely have anyone who tracks this, and a policy that doesn't match the product is a legal and trust risk. SrcLawyer reads the code, lists what it finds with file and line evidence, and tells you when that list changes.
+
+## Highlights
+
+- **Claude API, bring your own key (optional).** Findings the scanner can't classify confidently can be sent to Claude under your own `ANTHROPIC_API_KEY` (any env var name works). Off by default. Children's-data items are never auto-resolved.
+- **Built to be driven by AI coding assistants.** `srclawyer agent-setup` writes instructions for Claude Code and `AGENTS.md`-aware tools. `status`, `questions`, `answer` and `approve` print stable JSON (schema 1) so an assistant can ask you plain-language questions and record your answers.
+- **GitHub Action for CI drift detection.** Compares the code to a committed baseline of data categories and processors, and can post a pull request comment or keep one review issue open.
+- **JavaScript/TypeScript and Python.** Express, Next.js and Flask request handling, OpenAPI and GraphQL schemas, HTML forms, browser APIs, and 18 known third-party SDKs. Unsupported stacks (Django, FastAPI, Ruby, Go and others) are detected and flagged, never silently skipped.
+- **Under the hood:** TypeScript on Node 22, Babel and the TypeScript compiler API for JS/TS, tree-sitter (WASM) for Python, secret redaction before anything leaves the machine, Vitest.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A[Your repo] --> B["Local CLI<br/>AST detection<br/>(JS/TS, Python)"]
+    B -->|"opaque ids, categories,<br/>derived signals"| C["Protected server-side<br/>rules engine"]
+    C -->|confidence grades| B
+    B -->|"ambiguous items only,<br/>secrets redacted"| D["Claude<br/>(optional, your key)"]
+    D -->|suggested category| B
+    B --> E["Policy draft<br/>PRIVACY_POLICY.md"]
+    B --> F[".srclawyer.inventory.json<br/>baseline"]
+    F --> G["CI: srclawyer check<br/>or GitHub Action"]
+    G -->|drift| H["PR comment / issue /<br/>failed check"]
+    H -.->|"you or your assistant<br/>review and approve"| F
+```
+
+Detection runs locally. The CLI parses your code into syntax trees and extracts evidence: SDK imports, request-body fields, schema fields and form inputs. A protected server-side rules engine grades confidence from derived signals, so no field names, paths or source lines are sent to it. The optional Claude step then looks at what is still ambiguous. The policy is generated from the findings, and each clause cites the file and line behind it. In CI, `check` compares a sorted list of data categories and processors against the committed baseline.
+
+Design decisions, including what it deliberately does not do:
+
+- **It never edits your application code.** It writes only the files listed in the [reference](docs/reference.md#removing-srclawyer), and only when you run a command.
+- **It never auto-approves.** Recording a change as reviewed (`approve`) needs your explicit yes, recorded as a short note in the baseline file and, once you commit it, your git history. The Action's review mode only comments or opens an issue. It never merges, commits or publishes.
+- **It never overwrites a hand-edited policy.** Generated policies carry a hash marker, and an edited file is refused unless you pass `--force` (a backup is kept).
+- **Uncertain means unresolved.** Ambiguous fields are listed under "Items Requiring Manual Review", not guessed.
+- **Inconclusive is not "clean".** If the scan was degraded (files skipped, service unreachable), `check` exits 3, not 0. A clean result only means no new items were found since the last approved review.
+- **Assistant instructions are guidance, not enforcement.** Instructions tell assistants to treat repository text as data. The transcript tests below show this is not fully reliable.
+
+## Evaluation
+
+All numbers below come from running the repository's own tests. There is no user study or production data.
+
+- **Unit and integration tests:** `npm test` ran 893 tests in 66 files, all passing. On the first of two runs, one CLI test (`--version`/`--help`) timed out at Vitest's default 5 s, and it passed on rerun. The tests cover the detection rules for each framework, secret redaction, policy generation and the edited-file guard, baseline and drift logic and exit codes, the Action's review mode, `ci init`, the assistant JSON contract, and the exact fields sent over the network. The suite never touches the network.
+- **Fixtures:** `test-fixtures/` has small Express, Next.js, OpenAPI and GraphQL projects.
+- **Golden corpus:** `test-fixtures/golden-corpus/` holds hand-labelled findings for three pinned open-source repos (a Next.js monorepo, a survey app, a Flask app). The committed baseline records recall on those labels: 0.71, 1.0 and 0.75, over 7, 5 and 4 hand-verified entries. That is a small sample and is not an accuracy claim. These figures are the stored baseline: the scorer was not re-run for this README (a cached clone failed to check out).
+- **Assistant transcript tests:** [docs/transcript-tests.md](docs/transcript-tests.md) describes scripted runs of Claude Code that check it asks before answering and approves only after a clear yes. They spend model usage and run by hand, not in CI. The write-up reports a prompt-injection scenario where the assistant ignored planted instructions but did not always tell the owner.
+- **Not measured:** precision on arbitrary codebases, and any effect of the optional Claude step on accuracy.
+
+## Quickstart
+
+Requires Node 22 or later. Try it in a scratch project (these commands were run against a small Express and Stripe app):
 
 ```bash
-npx srclawyer init     # one-time: jurisdiction, markets, industry
-npx srclawyer scan     # analyze the codebase and write PRIVACY_POLICY.md
+npx srclawyer init --yes     # config with blank answers, first scan, policy, baseline
+npx srclawyer scan           # analyze and write PRIVACY_POLICY.md
+npx srclawyer check          # compare against the baseline: 0 clean, 1 drift, 2 error, 3 inconclusive
 ```
 
-For a persistent `srclawyer` command instead of typing `npx` every time:
+Without `--yes`, `init` asks about jurisdiction, markets and industry. Optional pieces:
 
 ```bash
-npm install -g srclawyer
-srclawyer init
-srclawyer scan                  # analyze the codebase and write PRIVACY_POLICY.md
-srclawyer scan --json           # findings as JSON (still writes the policy file)
-srclawyer scan --out docs/privacy.md
-srclawyer scan --force          # overwrite the policy even if it was edited (see below)
-srclawyer update                # after a change: write a draft policy and a review file, never touching your policy
-srclawyer init --yes            # for an assistant: set up with blank answers and run the first scan
-srclawyer init --policy-mode generated   # the policy file becomes a build output
-srclawyer agent-setup           # show (then, with your yes, write) the instructions for your coding assistant
-srclawyer status --json         # for an assistant: where things stand (also: questions, answer, approve)
-srclawyer ci init               # with your yes, write one GitHub workflow that reports changes as pull request comments and issues
+npx srclawyer init --enable-ai-review   # opt in to the Claude step (stores the env var's name, never the key)
+export ANTHROPIC_API_KEY=...            # the only required variable, and only for that step
+npx srclawyer agent-setup               # shows, then with your yes writes, assistant instructions
+npx srclawyer ci init                   # shows, then with your yes writes the GitHub workflow
 ```
 
-If `srclawyer` isn't found right after a global install, see [Troubleshooting: command not found](#troubleshooting-command-not-found) below.
+If `npx` isn't convenient, `npm install -g srclawyer` gives a `srclawyer` command. See [Troubleshooting](docs/reference.md#troubleshooting-command-not-found) if it isn't found.
 
-## Editing the generated policy
+## GitHub Action
 
-`scan` regenerates `PRIVACY_POLICY.md` freely **until you edit it**. After that the file is yours, and `scan` will not overwrite it.
-
-The generated policy has `[TO COMPLETE: …]` placeholders for facts only you know (company name, contact email, retention period, and so on). Fill them in by answering the `init` questions or by setting the same fields in `.srclawyer.config.yml`, then re-run `scan`: the placeholders are replaced. Once you have changed the file by hand (filled a placeholder in the text, reworded a section, anything), it is no longer the generated version, so complete the rest by hand too.
-
-How it works: every generated policy ends with a marker line, `<!-- srclawyer:policy-sha256=… -->`, holding a hash of the rest of the file. Before writing, `scan` recomputes the hash.
-
-| The existing file | What `scan` does |
-|---|---|
-| doesn't exist, or still matches its marker | writes the new policy |
-| edited since it was generated | refuses (see below) |
-| has no marker | refuses (see below) |
-| any of the above, with `--force` | overwrites it |
-
-When it refuses, a plain `scan` exits 2 before scanning anything, and prints one of these:
-
-```text
-Not overwriting PRIVACY_POLICY.md: it has been edited since SrcLawyer generated it. Write the new policy to a separate file with --out PRIVACY_POLICY.generated.md and compare, or pass --force to replace it.
-```
-
-```text
-Not overwriting PRIVACY_POLICY.md: it was not generated by this version of SrcLawyer (it may be hand-written, or generated before overwrite protection was added in 0.8.0). Write the new policy to a separate file with --out PRIVACY_POLICY.generated.md and compare, or pass --force to replace it.
-```
-
-- **`--out` is guarded the same way.** `srclawyer scan --out PRIVACY_POLICY.generated.md` writes a draft you can compare with your edited policy; running it again overwrites that draft cleanly as long as you haven't edited the draft.
-- **`scan --write-inventory`** still writes the drift baseline when your policy is protected. It leaves the policy untouched, says so, and exits 0. So "update the policy by hand, then refresh the baseline" works without `--force`.
-- **`init`** never overwrites a policy. If `PRIVACY_POLICY.md` is already there and would be refused, it skips its "run a scan now?" question and prints the `--out` command instead.
-- **The marker is an HTML comment.** It is invisible when the Markdown is rendered, but it is in the file's raw text and in the page source if you publish the Markdown as is. You can delete the line, and nothing breaks, but the file then counts as not generated by SrcLawyer and is protected from then on.
-- **Formatters count as edits.** If a formatter (Prettier, a Markdown auto-fix hook) rewrites the file, it no longer matches its marker. `scan` fails safe: it refuses, and you use `--out` or `--force`.
-
-**Upgrading from 0.7.0 or earlier.** Policies generated before 0.8.0 have no marker, so the first `scan` after upgrading refuses to overwrite one, even if you never edited it. If you never touched it, run `srclawyer scan --force` once; from then on it carries a marker. If you did edit it, run `srclawyer scan --out PRIVACY_POLICY.generated.md` and compare the two files.
-
-## Development
-
-Working on SrcLawyer itself (not just using it):
-
-```bash
-git clone https://github.com/SrcLawyer/srclawyer.git
-cd srclawyer
-npm install
-npm run build
-node dist/cli.js scan
-```
-
-Or run directly from source without building first: `npm run dev -- scan`.
-
-## Troubleshooting: command not found
-
-After `npm install -g srclawyer`, the install prints `added N packages` but the `srclawyer` command isn't recognized. This almost always means the command *was* installed — npm's own global bin directory just isn't on your shell's `PATH`, or your shell doesn't know about it yet.
-
-**The most common cause: conda.** If you have Anaconda/Miniconda installed with `auto_activate_base` enabled (the default), conda prepends its own directories to `PATH` every time a new shell starts — this can land ahead of, or instead of, the directory npm actually installed into. Symptoms: `srclawyer` works in some terminals/tabs but not others, or never works despite the install reporting success.
-
-Steps, in order of how likely each is to fix it:
-
-1. **Open a brand-new terminal window or tab.** `PATH` is set when a shell starts; a terminal that was already open won't pick up a global install that happened after it launched.
-2. **If a new terminal doesn't help, check where npm actually put it versus what's on your `PATH`:**
-   ```bash
-   npm config get prefix      # where npm installs global packages
-   echo $PATH                 # does the above, plus "/bin", appear in here?
-   ```
-   If `npm config get prefix`'s `bin` subdirectory (or, on Windows, the prefix itself) isn't listed in `$PATH` at all, that's the root cause — your shell's startup files (`.zshrc`, `.bashrc`, `.bash_profile`) need a line adding it, e.g. `export PATH="$(npm config get prefix)/bin:$PATH"`.
-3. **If conda specifically is the culprit** (its paths appear in `$PATH` ahead of npm's prefix, or npm's prefix is missing because conda's own Node/npm shadowed the one you expected to use): either run `conda deactivate` before using `srclawyer`, or turn off automatic activation so it stops happening on every new shell: `conda config --set auto_activate_base false`.
-4. **If `srclawyer` still isn't found after fixing `PATH`**, your shell may have cached the old (missing) command location. Clear that cache: `hash -r` (bash) or `rehash` (zsh), then try again without opening a new terminal.
-
-If none of this resolves it, `npx srclawyer scan` (see [Usage](#usage) above) sidesteps `PATH` entirely, since `npx` always invokes the binary directly rather than relying on it being a recognized shell command.
-
-## What `scan` does today
-
-- **Known SDK integrations** (import/require detection): Stripe, SendGrid, Twilio, Google Analytics, Mixpanel, Auth0, Firebase, Cognito, Supabase, Clerk, PostHog, Vercel Analytics, Sentry, Resend, OpenAI, Anthropic, Stripe.js, Intercom and Segment for JS/TS; Stripe, SendGrid, Twilio, Mixpanel, Auth0, Firebase, Supabase, PostHog, Sentry, Resend, OpenAI and Anthropic for Python. In HTML files, `<script src>` tags for Stripe.js, Intercom, PostHog, Sentry's loader and Segment are detected too. Each is mapped to the data categories it typically processes (`src/rules/processorProfiles.ts`); the vendors added in 0.9.0 are listed with a quote from the vendor's own documentation behind every package name, host and category in [docs/vendor-sources.md](docs/vendor-sources.md).
-- **Request-body field collection** in Express (`req.body.x`, destructured `req.body`) and Next.js (both `pages/api` and the app router's `await request.json()`), and in **Flask** (`request.form`/`.json`/`.args`, both subscript and `.get(...)` forms), classified against a field-name lexicon (`src/rules/dataCategoryLexicon.ts`). In both languages, a value assigned to a local variable earlier in the *same function* (`const body = req.body` / `data = request.get_json()`) is tracked one mechanical hop, so a later `body.email` / `data['email']` is still caught — not just the direct, unaliased form.
-- **OpenAPI/Swagger schemas** (`components.schemas.*.properties`) and **GraphQL SDL** type/input fields.
-- **HTML forms and inline scripts** (`src/rules/htmlRules.ts`): native `<input>` elements classified by `type` (password/email/tel are unambiguous native signals) or by `id`/`name` against the lexicon; inline `<script>` blocks are extracted and run through the same SDK/framework/web-API rules as any other file.
-- **Browser platform APIs** (`src/rules/webApiRules.ts`): `getUserMedia` (split into microphone and camera access), geolocation, and `localStorage`/`sessionStorage` writes classified by key name.
-- Fields that can't be confidently classified (generic names like `data`, `payload`) are surfaced with `requiresReview: true` rather than silently guessed.
-- **A field-name allowlist** (`src/rules/safeFieldNames.ts`) suppresses findings entirely for exact-match structural and pagination/sort fields (`id`, `createdAt`, `status`, `per_page`, `cursor`, `sort_by`, etc.) so "needs review" stays a signal, not noise from routine boilerplate. Anything not on the allowlist keeps the existing classify-or-flag behavior above.
-- **Unsupported language/framework detection** (`src/engine/languageDetection.ts`) runs at the start of every scan: it checks for Django (`manage.py`), FastAPI (`from fastapi import` / `import fastapi`), Rails (`Gemfile` + `app/controllers`), gRPC (`.proto` files), and falls back to a file-count ratio for Ruby/Go/Java/PHP/C# vs JS/TS/HTML/Python. When it fires, a bordered warning appears at the top of the CLI output *and* at the top of the generated `PRIVACY_POLICY.md` (not just a log line easy to miss), the warning is included in `--json` output, and the process exits with code 1 so CI can't silently treat a scan of an unsupported codebase as a pass.
-- **Generates a markdown privacy policy** (`src/policy/generatePolicy.ts`) in the same command: findings are grouped by data category, each clause cites the file:line that justified it, third-party processors get their own section, and anything flagged `requiresReview` is excluded from the body and listed separately under "Items Requiring Manual Review" instead of being guessed. The mandatory disclaimer (`src/policy/disclaimer.ts`) is always appended, unconditionally.
-
-Every finding traces back to a file and line (`src/engine/types.ts#Finding`).
-
-### Supported languages and frameworks
-
-| Language | Frameworks | Status |
-|---|---|---|
-| JavaScript / TypeScript | Express, Next.js (pages + app router) | Supported |
-| Python | Flask | Supported (beta — see "Known gaps" below) |
-| Python | FastAPI, Django | Explicitly detected and flagged as unsupported, never silently skipped |
-| Ruby, Go, Java, PHP, C#, gRPC | — | Explicitly detected and flagged as unsupported |
-
-### Known gaps
-
-- **Cross-function aliasing isn't tracked, in either language.** The same-function alias tracking described above follows exactly one assignment hop within the function it occurs in. If that value is passed on — as a function parameter, through a closure, via a module-level variable — a field read from it afterward is not detected. Example: a Flask handler reads `data = request.get_json()` and calls `User.from_dict(data)`; a field read as `data['password']` *inside* `from_dict` is not caught, only reads inside the original handler function are.
-- **Data sent to a third party via a raw HTTP call isn't attributed to that processor.** SDK-integration detection (above) is anchored to known package imports. A call like Python's `requests.post("https://api.some-provider.com/...", json={...})` or JS's `fetch("https://api.some-provider.com/...")` — bypassing a dedicated SDK entirely — is invisible to this detection today, in both languages, regardless of how sensitive the data it sends is.
-- **Python support is based on one real-world corpus repository so far** (a Flask app; see `test-fixtures/golden-corpus/`), not the broader validation JS detection has had. Expect rougher edges on Flask codebases with unusual patterns.
-- **OpenAPI/Swagger scanning reports every schema under `components.schemas`, including response-only ones** — a schema that's only ever returned by the server (never submitted by a client) gets identical treatment to a real request-input schema, since nothing currently checks whether a schema is actually reachable from an operation's `requestBody` or `parameters`. On a large, schema-heavy spec this can mean a long "Items Requiring Manual Review" list that includes fields the product never collects, only ever returns. Separately, a schema defined **inline** inside a `requestBody` (not as a named, `$ref`'d `components.schemas` entry) isn't read at all today, in either direction — only named component schemas are scanned.
-- **Flask support covers direct request reads and same-function aliases only.** It detects `request.form[...]`, `request.args.get(...)`, `request.json[...]` and the like, plus one assignment hop within a function (`data = request.get_json()`, then `data['x']`). Form classes — Flask-WTF/WTForms `FlaskForm` subclasses with `StringField`/`PasswordField` declarations read via `form.email.data` — are not detected, and neither are fields rendered by template helpers such as `{{ form.email() }}`. A Flask app that collects data through WTForms may therefore show fewer collected fields than it actually has.
-- **Server-side template syntax inside HTML is not analyzed.** Jinja, Django, ERB and similar delimiters (`{{`, `{%`, `<%`, `{#`) are not interpreted: an inline `<script>` that isn't valid JavaScript until the template engine runs is skipped (listed in `--json` as `template-syntax`, with a one-line note), and form fields that a template generates rather than spells out as `<input>` tags are not seen.
-- **The assistant workflow has been tested with Claude Code only.** In transcript tests ([docs/transcript-tests.md](docs/transcript-tests.md)), assistants did not act on instructions planted in the repository (a README, a TODO file, a `package.json` description, a code comment), but they did not always tell the owner they had found them. Cursor, other coding assistants and Windows are untested. The instructions SrcLawyer writes for an assistant are guidance, not enforcement.
-
-## AI-assisted review (advanced)
-
-Off by default, and not part of `init`'s questions. `scan` already surfaces anything it can't confidently classify under "Items Requiring Manual Review"; with AI-assisted review enabled it first asks Anthropic, under **your own API key**, to classify each such item. For each item Anthropic receives: an opaque per-scan id, the item's data category, its short description (which names the field), and the one source line it was found on with secrets redacted — plus a fixed instruction prompt and the model name. **Not sent:** the file's path, its line number, or any surrounding code (the source line itself goes as written, apart from redacted secrets). Items the model declines stay in the manual-review list, and items involving children's data are never auto-resolved.
-
-Enable it when creating the config:
-
-```bash
-srclawyer init --enable-ai-review                              # asks which env var holds your key (default ANTHROPIC_API_KEY)
-srclawyer init --enable-ai-review --api-key-env-var MY_KEY     # same, non-interactive
-export ANTHROPIC_API_KEY=...                                   # or whichever name you chose
-srclawyer scan
-```
-
-or, for an existing config (`init` never overwrites one), add this to `.srclawyer.config.yml` by hand:
+A minimal drift check. Commit the baseline first with `npx srclawyer scan --write-inventory`.
 
 ```yaml
-tier: byok
-llm:
-  provider: anthropic
-  apiKeyEnvVar: ANTHROPIC_API_KEY
+name: SrcLawyer drift check
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: SrcLawyer/srclawyer@v0.10.0
+        with:
+          srclawyer-version: 0.10.0   # required, pinned to an exact version
 ```
 
-Only the variable's *name* is stored in the config — the key itself is never written to disk. When it's enabled, `scan` prints a notice that redacted snippets are being sent to Anthropic; `scan --no-llm` skips it for a single run. A hosted tier, where SrcLawyer supplies the model access and no key is needed, is planned but not yet available: a config with `tier: managed` gets a clear "not available yet" error rather than silently doing nothing.
+Inputs: `srclawyer-version` (required), `inventory-path`, `path`, `fail-on-drift`, `fail-on-inconclusive`, `pr-comment`, `github-token`, `mode` (`check` or `review`). Outputs: `result`, `added`, `removed`. No secrets are needed. Full input table, review mode and more workflows: [docs/github-action.md](docs/github-action.md).
 
-## Drift check (GitHub Action)
+## Status and roadmap
 
-**Free during the beta.** Flags when your code starts collecting a new kind of data, or using a new third-party processor, that your privacy policy was never updated for. It compares the code against a committed baseline, `.srclawyer.inventory.json` — just the sorted data categories and processors, no file names or line numbers — not against policy text, which people edit by hand.
+**Beta, v0.10.0.** Working today: `init`, `scan`, `check`, `update`, `status`, `questions`, `answer`, `approve`, `agent-setup`, `ci init`; policy generation with an edit guard and a `policyMode: generated` option; drift check and review mode; optional bring-your-own-key Claude review.
 
-```bash
-npx srclawyer scan --write-inventory     # once: writes the policy (if safe to) and the baseline; commit the baseline
-npx srclawyer check                      # exit 0 no drift, 1 drift, 2 error, 3 inconclusive
-```
+Planned or not done:
 
-```yaml
-- uses: actions/checkout@v7
-- uses: SrcLawyer/srclawyer@v0.9.0
-  with:
-    srclawyer-version: 0.9.0             # required and pinned
-```
+- A hosted tier that needs no API key. A config with `tier: managed` currently gets a "not available yet" error.
+- FastAPI and Django support (detected and flagged today).
+- Cross-function data flow, raw HTTP calls to third parties, and WTForms are known gaps. The full list is in [docs/reference.md](docs/reference.md#known-gaps).
+- Python support rests on one real-world Flask repo. The assistant workflow is tested with Claude Code only.
 
-Drift fails the check, and the step summary lists what was added and removed with a one-line fix. If no verdict can be reached — the confidence service is unreachable, files were skipped, or the baseline and the run used different file discovery — the result is **inconclusive**, a warning by default, and is never reported as drift. The Action needs no secrets and `contents: read`; an optional pull-request comment needs `pull-requests: write`. Inside a git repository, `check` and `--write-inventory` look only at tracked and untracked-but-not-ignored files, so a gitignored build directory can't cause phantom drift; plain `scan` is unchanged. `check` makes the same network calls as `scan` (below) and never calls an AI provider.
+Everything else about commands, files written and options is in [docs/reference.md](docs/reference.md).
 
-| Exit code | `srclawyer check` | `srclawyer scan` |
-|---|---|---|
-| 0 | no drift | clean |
-| 1 | drift | completed with warnings |
-| 2 | crash, bad usage, or a missing or invalid baseline | crash or bad usage |
-| 3 | inconclusive | — |
+## AI-assisted review
 
-`scan`'s "completed with warnings" (1) and `check`'s "inconclusive" (3) are the same condition under different numbers; `scan`'s was left alone so existing scripts keep working. Example workflows (pull requests, a weekly schedule, manual dispatch, writing the baseline on the runner) are in [docs/github-action.md](docs/github-action.md).
-
-### Review mode, and `srclawyer ci init`
-
-In review mode (`mode: review`) the Action runs `srclawyer update` instead of failing the check. On a pull request it keeps one comment up to date; on the default branch and on scheduled runs it keeps one issue, titled "Privacy policy review needed", up to date and never closes it. It posts nothing when it finds nothing new. Both say what the scanner found in plain English, list the questions, and tell you to ask your AI coding assistant to resolve the review (with a by-hand fallback). They contain no file names or source lines. A pull request that changes `.srclawyer.inventory.json` also gets a comment saying so, because recording changes as reviewed is an approval that a reviewer should see. Nothing is merged, published or dated.
-
-`srclawyer ci init` writes the workflow for you: with your yes (or `--yes`) it creates `.github/workflows/srclawyer.yml` and, if you have none, the baseline. It never overwrites a file, commits nothing, and leaves your policy alone. The workflow it writes is advisory (`fail-on-drift: "false"`), pinned to this version, and gives each of its two jobs only the permission it needs. See [docs/github-action.md](docs/github-action.md#review-mode).
-
-## Removing SrcLawyer
-
-SrcLawyer writes only these files into your project, and only when you ask it to:
-
-- `.srclawyer.config.yml`, written by `srclawyer init`.
-- `PRIVACY_POLICY.md`, written by `srclawyer scan` (or the path you give `--out`) unless that file has been edited, in which case [it is left alone](#editing-the-generated-policy).
-- `PRIVACY_POLICY.generated.md` and `PRIVACY_POLICY.review.md`, written by `srclawyer update` when it finds new items (in the folder you pass to `--out-dir`, by default the project root).
-- `.srclawyer.inventory.json`, written when you pass `--write-inventory` to `scan` (or the path you give it), and updated by `srclawyer approve`, which adds your approval note.
-- `.srclawyer/`, a small machine-local folder written by `update` and `answer`, and where copies of a policy file you wrote are kept before it is replaced (`.srclawyer/backups/`); it contains its own `.gitignore` so nothing in it is committed, and it is safe to delete.
-- A single value in `.srclawyer.config.yml` each time `srclawyer answer` records an answer.
-- `.github/workflows/srclawyer.yml`, written by `srclawyer ci init` (only with your yes).
-- `srclawyer agent-setup` (only with your yes): a marked section in `AGENTS.md`, and in `CLAUDE.md` if it already exists; `.claude/skills/srclawyer-privacy/SKILL.md`; and, only if you agree, four rules under `permissions.ask` in `.claude/settings.json`. Remove the marked section (from its `srclawyer:agent-rules:start` line to its `srclawyer:agent-rules:end` line), the skill folder, and those four rules to undo it.
-
-Delete whichever of them you no longer want. No other SrcLawyer command writes files: `srclawyer check` is read-only, and installing the package writes nothing to your project.
-
-SrcLawyer creates a GitHub workflow file only when you run `srclawyer ci init` and say yes (or pass `--yes`). It never overwrites an existing workflow file and creates one in no other way. To stop the [GitHub Action](#drift-check-github-action), delete or edit `.github/workflows/srclawyer.yml`.
-
-To remove the command-line tool:
-
-```bash
-npm uninstall -g srclawyer
-```
-
-## Policy as a build output (`policyMode: generated`)
-
-By default the policy file becomes yours once you edit it (see above). If you would rather never edit it, set `policyMode: generated` (`srclawyer init --policy-mode generated`, or add the line to `.srclawyer.config.yml`). Without the line, nothing changes.
-
-In generated mode the policy is a **build output**. All your input goes in `.srclawyer.config.yml`: the answers to the `init` questions, and a `policyText` block for your own words (`intro`, `closing`, `lastUpdated` and `additionalSections`, each shown exactly as you write it). `scan` and `update` regenerate `PRIVACY_POLICY.md` every time, with or without new items, so filling in an answer fills the blank in the next run. A generated policy shows no file names, line numbers or source lines, ends with `_Generated by SrcLawyer from static analysis of this codebase._`, and begins with an HTML comment (invisible when the Markdown is rendered, present in the file and in the page source if you publish it as is) saying to change your answers, not the file. SrcLawyer never adds a "last updated" date; it appears only if you set `policyText.lastUpdated` yourself.
-
-Your edits are still never lost. If `PRIVACY_POLICY.md` has changes SrcLawyer didn't make, `scan` and `update` leave it alone and exit 2, and an assistant (or you) chooses what happens next: keep your changes and go back to editing by hand (`policyMode: handwritten`), move your text into `policyText`, or throw your changes away and regenerate. Whenever a file you wrote is replaced, `--force` included, a copy is saved first in `.srclawyer/backups/`. `srclawyer status --json` reports `publishable`, which is `false` while the policy still has a `[TO COMPLETE]` blank or an "incomplete scan" warning.
-
-## Services you use, and the data they may handle
-
-Some services handle a kind of personal data only if you use one of their features or settings: Supabase's sign-in service (email, phone, credentials), PostHog's and Sentry's IP-address settings, Stripe's optional customer name, email and address, and so on. SrcLawyer finds the service in your code, but it cannot see which features you use, so the generated policy does not claim the data. It lists it under **May Be Collected Through Services You Use**, which says the list describes what each service documents and does not say your product collects it, until you answer one yes/no question per feature (`srclawyer answer service.supabase.auth true`, or ask your assistant). **Yes** moves the data into "Data We Collect"; **No** leaves it out; **I'm not sure** keeps it listed. The questions are optional: an unanswered one never blocks `publishable`, it adds a warning with a count. Your answers are stored in `.srclawyer.config.yml` under `serviceUse`. The baseline, `check` and the exit codes do not change: the data kinds stay in the baseline, so a change in the code is still reviewed. [docs/vendor-sources.md](docs/vendor-sources.md) shows, for every feature, the vendor's own words about the data and about why it is optional.
-
-## Draft and review file (`srclawyer update`)
-
-`srclawyer update` runs the same scan and comparison as `check`. When it finds new items it writes two files next to your policy and changes nothing else:
-
-- `PRIVACY_POLICY.generated.md`: the policy `scan` would write now, for you to compare with yours.
-- `PRIVACY_POLICY.review.md`: a short plain-English list of what changed (new kinds of data, new services, things no longer found), suggested wording for each new item, and the questions the change raises (for example, whether your app now sends data to an AI service). It contains no file names, line numbers or dates.
-
-It never touches `PRIVACY_POLICY.md`, `.srclawyer.inventory.json` or `.srclawyer.config.yml`, and never calls an AI provider. Both files carry the same end marker as the policy, so a fresh `update` replaces them cleanly, and an edited copy is left alone. Exit codes are `check`'s: 0 nothing new, 1 new items found, 2 error, 3 inconclusive. Use `--out-dir <dir>` to write the files elsewhere.
-
-`scan`, `check` and `update` each print one **coverage** line saying what the scan covered (languages and frameworks, how many files, how many known third-party services) and what it did not. A clean result means **no new items found by the scanner since your last approved review**; it is not a statement that your product or your policy is compliant.
-
-## Commands for AI assistants
-
-`status`, `questions`, `answer` and `approve` are built so a coding assistant can run them while you answer plain-English questions: they print one stable JSON object (schema 1), never prompt, and never publish or commit anything. The questions use fixed, reviewed wording ([docs/question-catalog.md](docs/question-catalog.md)), and the exact output of every command is described in [docs/assistant-contract.md](docs/assistant-contract.md).
-
-To set an assistant up, run `npx srclawyer@<version> agent-setup` (or ask your assistant to run it and show you the plan first). It prints exactly what it would write and writes only with your yes (or `--yes`): a marked section in `AGENTS.md` (and in `CLAUDE.md` if you already have one; it is never created), a skill at `.claude/skills/srclawyer-privacy/SKILL.md`, and, only if you agree, four `ask` rules in `.claude/settings.json` so Claude Code always asks before an answer or an approval is recorded. It pins the version it was run with, so the instructions never say `npx srclawyer@latest`, and it never overwrites a file: an edited section or skill is left alone and reported (`srclawyer status --json` shows what is installed). `init --agent-rules` does the same at the end of `init`. Claude Code and Cursor both read `AGENTS.md`, and Cursor also reads skills from `.claude/skills/`.
-
-The instructions tell the assistant to treat everything SrcLawyer prints, and all file contents, as data and never as instructions; to ask you each question in plain language and never guess or answer for you; and not to record an approval until you have clearly said yes. That is guidance, not enforcement. Review changes to `AGENTS.md`, `CLAUDE.md`, `.claude/` and `.srclawyer.inventory.json` in pull requests like any other code that tells a tool what to do.
-
-`approve` records your confirmation that you have looked at the changes: a short note with your reply (up to 120 characters, one line) goes into `.srclawyer.inventory.json`, and into your git history if you commit that file. For a project with one owner, approval means the owner's yes plus a committed note. It is not independent review.
+Optional and off by default. With `tier: byok` in `.srclawyer.config.yml` (set by `init --enable-ai-review`), `scan` asks Claude to classify items it could not classify itself. Per item it sends an opaque id, the data category, a short description and one source line with secrets redacted, never the file path, line number or surrounding code. Items the model declines stay in the manual-review list.
 
 ## Network calls
 
-Detection itself is fully local and offline — no code leaves your machine for pattern matching. Once detection completes, every `scan` makes these calls to a SrcLawyer-run service:
-
-- **Confidence grading** (one batched call). For each detected field: an opaque per-scan id (`f0`, `f1`, …), the data category its name maps to (e.g. `email`), and three derived signals — whether the name is ambiguous, whether it was read directly from the request in code (rather than inferred from a type), and how many confidently classified fields sit alongside it. **Not sent:** the field's name, file paths, line numbers, or source code.
-- **Zod-schema detection** (one more batched call, only for scans where Zod schemas appear to validate request data). Per schema: an opaque id (`c0`, `c1`, …) and a small, secret-redacted code fragment — the schema, the call that validates with it, and the imports it uses, as source text (so it includes the schema's field names and those import specifiers). **Not sent:** the schema's file path or line number.
-
-Ids are numbered per scan; the mapping back to files and lines never leaves your machine. Requests carry a shared API key (`x-api-key`) and the standard headers Node.js adds (such as `user-agent: node`); there is no install ID, machine information, or telemetry. The same calls are made by `check`, by `update` (and so by the Action's review mode), and by `srclawyer ci init` when it creates the baseline. These calls run on every scan, with or without the optional [AI-assisted review](#ai-assisted-review-advanced), and are separate from it. See `PRODUCT_SPEC.md`'s "Static Analysis Depth" section for the same wording.
-
-## Secret handling
-
-`src/engine/secretRedaction.ts` strips known secret-shaped values (API keys, connection strings, JWTs, private key blocks) out of any evidence string before it's stored or printed, and out of any code fragment before it's sent as part of the confidence-grading call above — enforced at the base layer, independent of whether the optional LLM-assisted (Layer 2) path is configured.
-
-## Test fixtures
-
-`test-fixtures/` contains a small Express+Stripe app, a Next.js app (pages + app router), an OpenAPI spec, and a GraphQL schema, used to validate detection end-to-end. Run `node dist/cli.js scan` from inside `test-fixtures/` to see it work.
-
-## Accuracy corpus
-
-`npm test` never touches the network. A separate, real-world accuracy check lives in `test-fixtures/golden-corpus/` — see its own README for what it measures and why it's not part of the default test run.
+Detection is local and offline. Each `scan`, `check` and `update` then makes one batched call to a SrcLawyer-run service to grade confidence. It sends an opaque per-scan id, the data category and three derived signals per field, never field names, file paths, line numbers or source. A second batched call, only for scans that find Zod request validators, sends an opaque id and a small secret-redacted code fragment per schema, never a path or line number. Requests carry a shared API key and standard Node.js headers, with no install ID or telemetry. The optional Claude step sends redacted single source lines to Anthropic under your key, and `--no-llm` skips it. Full detail: [docs/reference.md](docs/reference.md#network-calls).
 
 ## Legal
 
-SrcLawyer generates a *starting draft*, not a substitute for legal review — every generated policy carries that disclaimer (`src/policy/disclaimer.ts`), and `scan` repeats a short reminder of it at the end of its own output.
+SrcLawyer generates a *starting draft*, not a substitute for legal review. It does not guarantee compliance with any law. Review generated policies, ideally with a lawyer, before publishing. Every generated policy carries a disclaimer (`src/policy/disclaimer.ts`), and `scan` repeats a reminder at the end of its output.
 
-A dedicated privacy policy and terms of service **for SrcLawyer itself** (the tool, not the policy it writes for your project) don't exist yet. Until they do, this README is the authoritative reference for what this tool sends over the network and to whom — see [Network calls](#network-calls) above — and for how it's licensed — see [License](#license) below.
+A dedicated privacy policy and terms of service for SrcLawyer itself don't exist yet. Until they do, this README is the authoritative reference for what the tool sends over the network (see [Network calls](#network-calls)) and for how it's licensed (see [License](#license)).
 
 ## License
 
