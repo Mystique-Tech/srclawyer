@@ -7,6 +7,7 @@ import { runCiInit, defaultBranch, type CiInitIo } from "../src/commands/ciInit.
 import { CHECKOUT_SHA, CHECKOUT_VERSION, renderWorkflow, WORKFLOW_TEMPLATE } from "../src/ci/workflow.js";
 import { CI_INIT } from "../src/assistant/wording.js";
 import { DEFAULT_INVENTORY_PATH, parseInventory } from "../src/inventory/inventory.js";
+import { readPackageVersion } from "../src/version.js";
 import { cloneRepo, git, initRepo, tempDir, workerStandIn } from "./support/gitFixture.js";
 
 const CATALOG = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "docs", "question-catalog.md"), "utf8");
@@ -100,7 +101,7 @@ describe("srclawyer ci init", () => {
     expect(await runCiInit(root, { yes: true }, io())).toBe(0);
 
     const workflow = readFileSync(join(root, WORKFLOW), "utf8");
-    expect(workflow).toContain("SrcLawyer/srclawyer@v0.10.0");
+    expect(workflow).toContain(`SrcLawyer/srclawyer@v${readPackageVersion()}`);
     const baseline = parseInventory(readFileSync(join(root, DEFAULT_INVENTORY_PATH), "utf8"));
     expect(baseline.ok && baseline.inventory.approval).toBeUndefined();
     expect(existsSync(join(root, "PRIVACY_POLICY.md"))).toBe(false);
