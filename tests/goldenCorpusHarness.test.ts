@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { filePatternMatches, findingMatchesExpected, scoreCorpus } from "../scripts/corpusScoring.js";
+import { filePatternMatches, findingMatchesExpected, scoreCorpus, scorePolicyBody } from "../scripts/corpusScoring.js";
 import type { ExpectedFinding } from "../scripts/corpusScoring.js";
 import type { Finding } from "../src/engine/types.js";
 
@@ -155,5 +155,50 @@ describe("scoreCorpus", () => {
     expect(score.findingsRealPii).toBe(0);
     expect(score.findingsDocumentedNonPii).toBe(0);
     expect(score.findingsUnmatched).toBe(0);
+  });
+});
+
+describe("scorePolicyBody", () => {
+  const resolvedAs = (categories: Finding["dataCategories"]): Finding["llmResolution"] => ({
+    outcome: "resolved",
+    reason: null,
+    provider: "anthropic",
+    model: "test",
+    resolvedDataCategories: categories,
+    resolvedDescription: "resolved",
+  });
+
+  it("leaves an ambiguous finding out of the body until Layer 2 resolves it, then uses the resolved categories", () => {
+    const expected = [makeExpected({ dataCategory: "email" })];
+    const ambiguous = makeFinding({ requiresReview: true, dataCategories: ["generic_pii"], confidence: "low" });
+
+    const layer1 = scorePolicyBody([ambiguous], expected);
+    expect(layer1).toMatchObject({ realPiiInBody: 0, ambiguous: 1, resolved: 0, unresolved: 1 });
+
+    const layer2 = scorePolicyBody([{ ...ambiguous, llmResolution: resolvedAs(["email"]) }], expected);
+    expect(layer2).toMatchObject({ realPiiInBody: 1, resolved: 1, unresolved: 0, resolvedMatchingRealPii: 1, resolvedUnverified: 0 });
+  });
+
+  it("ignores confidence, since the policy body does not filter on it", () => {
+    const expected = [makeExpected({ minConfidence: "high" })];
+    expect(scorePolicyBody([makeFinding({ confidence: "low" })], expected).realPiiInBody).toBe(1);
+  });
+
+  it("counts a resolution that puts a documented non-PII field into the body, and one with no ground truth", () => {
+    const expected = [makeExpected({ classification: "documented_non_pii", dataCategory: "email", lineRange: [1, 5] })];
+    const findings = [
+      makeFinding({ location: { file: "server.js", line: 3, column: 0 }, requiresReview: true, llmResolution: resolvedAs(["email"]) }),
+      makeFinding({ location: { file: "other.js", line: 3, column: 0 }, requiresReview: true, llmResolution: resolvedAs(["email"]) }),
+    ];
+    expect(scorePolicyBody(findings, expected)).toMatchObject({
+      documentedNonPiiInBody: 1,
+      resolvedMatchingDocumentedNonPii: 1,
+      resolvedUnverified: 1,
+    });
+  });
+
+  it("counts declined items separately and keeps them out of the body", () => {
+    const declined = makeFinding({ requiresReview: true, llmResolution: { outcome: "declined", reason: "unclear", provider: "anthropic", model: "test" } });
+    expect(scorePolicyBody([declined], [makeExpected({})])).toMatchObject({ realPiiInBody: 0, declined: 1, resolved: 0 });
   });
 });

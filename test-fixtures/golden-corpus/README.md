@@ -30,6 +30,12 @@ Every `expected-findings` entry carries a `classification`: `"real_pii"` (this l
   - `findingsUnmatched` means "not yet covered by ground truth either way" — not "wrong." Growing `expected-findings` over time (in both directions) is what makes this breakdown a meaningful signal.
 - Some `real_pii` entries are marked **KNOWN MISS** in their `note` — real PII/credential collection at that exact file/line that the tool does *not* currently detect. These are intentional: they make today's real gaps visible in the recall number rather than only ever measuring what's already easy.
 
+## In the policy body, and what Layer 2 changes
+
+Recall above measures detection: a finding still flagged "needs review" counts. Each run also prints **in the policy body**: how many `real_pii` and `documented_non_pii` entries the generated policy would actually list, using the same rule as `src/policy/generatePolicy.ts` (confident, or resolved by Layer 2 under its resolved categories; confidence is not filtered). It is informational, not gated.
+
+Layer 2 never changes detection recall, because it only attaches `llmResolution` to a finding. So `npm run test:corpus:with-llm` compares the policy-body numbers for Layer 1 alone and Layer 1 + 2. It also prints how many ambiguous items were resolved, declined or left unresolved, and whether each resolved one matches real PII, documented non-PII or nothing hand-verified yet. It makes real Anthropic API calls with `ANTHROPIC_API_KEY` from `.env`. If any call fails (a bad key, for example), the comparison is reported as invalid and the run exits 1, since a failed call looks the same as a model that resolved nothing. Set `CORPUS_SUMMARY_PATH` to also write the comparison as JSON.
+
 ## Scope boundary: Zod/schema-based detection
 
 `src/rules/zodPreFilter.ts` and the protected-logic service it calls recognize Zod schemas used to validate incoming request data, but not schemas that merely exist in the codebase for other purposes (e.g. validating a third-party API response, an environment variable, or an internal config object) — even though those are identical AST-wise. The exact scope rule is part of the protected detection logic and isn't documented here.
