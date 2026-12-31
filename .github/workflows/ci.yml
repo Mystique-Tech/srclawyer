@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
+  # Runs the published Action, by its original name, against a fixture app: checks that the
+  # release still resolves and runs end to end on a clean runner.
+  action-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - name: Write a baseline for the fixture on the runner
+        working-directory: test-fixtures/express-stripe-app
+        run: npx --yes srclawyer@0.10.0 scan --write-inventory
+      - id: drift
+        uses: SrcLawyer/srclawyer@v0.10.0
+        with:
+          srclawyer-version: 0.10.0
+          path: test-fixtures/express-stripe-app
+      - name: Expect no drift
+        run: test "${{ steps.drift.outputs.result }}" = "no-drift"
