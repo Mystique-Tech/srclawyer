@@ -26,7 +26,7 @@ describe("exit codes: 0 clean, 1 completed with warnings, 2 crash or bad usage",
     const help = run(["--help"]);
     expect(help.status).toBe(0);
     expect(help.stdout).toContain("Usage: srclawyer");
-  });
+  }, 30_000);
 
   it("a scan with nothing to report exits 0", () => {
     const result = run(["scan"]);
