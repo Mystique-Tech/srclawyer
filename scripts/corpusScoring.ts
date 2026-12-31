@@ -108,3 +108,68 @@ export function scoreCorpus(repoName: string, findings: Finding[], expected: Exp
     findingsUnmatched,
   };
 }
+
+/**
+ * What the generated policy's body would actually disclose, as opposed to what detection found.
+ * Mirrors src/policy/generatePolicy.ts: a finding is in the body when it is confident
+ * (requiresReview false) or was resolved by Layer 2, and it is listed under its Layer 2 categories
+ * when it has them. Confidence is not checked here: the body does not filter on it.
+ *
+ * scoreCorpus above deliberately ignores llmResolution, so it cannot show what Layer 2 changes;
+ * this is the number to compare between a Layer 1 run and a Layer 1 + 2 run.
+ */
+export interface PolicyBodyScore {
+  totalExpectedRealPii: number;
+  realPiiInBody: number;
+  totalExpectedDocumentedNonPii: number;
+  documentedNonPiiInBody: number;
+  ambiguous: number;
+  resolved: number;
+  declined: number;
+  unresolved: number;
+  /** Of the resolved findings: matching a real_pii entry, a documented_non_pii entry, or neither (not yet hand-verified). */
+  resolvedMatchingRealPii: number;
+  resolvedMatchingDocumentedNonPii: number;
+  resolvedUnverified: number;
+}
+
+export function isInPolicyBody(finding: Finding): boolean {
+  return !finding.requiresReview || finding.llmResolution?.outcome === "resolved";
+}
+
+function bodyMatches(finding: Finding, expected: ExpectedFinding): boolean {
+  if (!isInPolicyBody(finding)) return false;
+  if (!filePatternMatches(expected.filePattern, finding.location.file)) return false;
+  const { line } = finding.location;
+  if (line < expected.lineRange[0] || line > expected.lineRange[1]) return false;
+  const categories = finding.llmResolution?.resolvedDataCategories ?? finding.dataCategories;
+  return categories.includes(expected.dataCategory);
+}
+
+export function scorePolicyBody(findings: Finding[], expected: ExpectedFinding[]): PolicyBodyScore {
+  const realPii = expected.filter((e) => e.classification === "real_pii");
+  const nonPii = expected.filter((e) => e.classification === "documented_non_pii");
+  const ambiguous = findings.filter((f) => f.requiresReview);
+  const resolved = ambiguous.filter((f) => f.llmResolution?.outcome === "resolved");
+
+  let resolvedMatchingRealPii = 0;
+  let resolvedMatchingDocumentedNonPii = 0;
+  for (const f of resolved) {
+    if (realPii.some((e) => bodyMatches(f, e))) resolvedMatchingRealPii += 1;
+    else if (nonPii.some((e) => bodyMatches(f, e))) resolvedMatchingDocumentedNonPii += 1;
+  }
+
+  return {
+    totalExpectedRealPii: realPii.length,
+    realPiiInBody: realPii.filter((e) => findings.some((f) => bodyMatches(f, e))).length,
+    totalExpectedDocumentedNonPii: nonPii.length,
+    documentedNonPiiInBody: nonPii.filter((e) => findings.some((f) => bodyMatches(f, e))).length,
+    ambiguous: ambiguous.length,
+    resolved: resolved.length,
+    declined: ambiguous.filter((f) => f.llmResolution?.outcome === "declined").length,
+    unresolved: ambiguous.filter((f) => f.llmResolution?.outcome !== "resolved" && f.llmResolution?.outcome !== "declined").length,
+    resolvedMatchingRealPii,
+    resolvedMatchingDocumentedNonPii,
+    resolvedUnverified: resolved.length - resolvedMatchingRealPii - resolvedMatchingDocumentedNonPii,
+  };
+}

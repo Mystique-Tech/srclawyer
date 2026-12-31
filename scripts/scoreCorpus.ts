@@ -11,7 +11,7 @@ import { resolveAmbiguousFindings } from "../src/llm/resolveAmbiguousFindings.js
 import { MAX_FRAGMENT_BYTES } from "../src/rules/zodPreFilter.js";
 import type { Finding } from "../src/engine/types.js";
 import type { SrcLawyerConfig } from "../src/config/config.js";
-import { scoreCorpus, type ExpectedFinding } from "./corpusScoring.js";
+import { scoreCorpus, scorePolicyBody, type ExpectedFinding, type PolicyBodyScore } from "./corpusScoring.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const MANIFEST_PATH = join(HERE, "..", "test-fixtures", "golden-corpus", "manifest.json");
@@ -34,7 +34,7 @@ interface Manifest {
 
 function currentHeadSha(dir: string): string | null {
   try {
-    return execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
+    return execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
   } catch {
     return null;
   }
@@ -54,7 +54,10 @@ function ensureCloned(repo: RepoManifestEntry): string {
     // remote already exists from a partial prior run
   }
   execFileSync("git", ["fetch", "--depth", "1", "origin", repo.pinnedSha], { cwd: dir, stdio: ["ignore", "ignore", "inherit"] });
-  execFileSync("git", ["checkout", "-q", "FETCH_HEAD"], { cwd: dir });
+  // Forced, then cleaned: an interrupted earlier run can leave files on disk that git doesn't track
+  // yet, and a plain checkout refuses to overwrite them. The cache only ever holds pinned clones.
+  execFileSync("git", ["checkout", "-q", "-f", "FETCH_HEAD"], { cwd: dir });
+  execFileSync("git", ["clean", "-q", "-fdx"], { cwd: dir });
   return dir;
 }
 
@@ -79,10 +82,17 @@ async function resolveWithLayer2(findings: Finding[]): Promise<Finding[] | null>
 
   console.error(`  Sending ${ambiguous.length} ambiguous item(s) to ${provider.name} (real API calls)...`);
   const resolved = await resolveAmbiguousFindings(ambiguous, provider, {
-    collectsChildrensData: LLM_CONFIG.collectsChildrensData,
+    collectsChildrensData: LLM_CONFIG.collectsChildrensData === true,
   });
   const resolvedById = new Map(resolved.map((f) => [f.id, f]));
   return findings.map((f) => resolvedById.get(f.id) ?? f);
+}
+
+function printPolicyBody(label: string, body: PolicyBodyScore): void {
+  console.error(
+    `  [${label}] in the policy body: real PII ${body.realPiiInBody}/${body.totalExpectedRealPii}, ` +
+      `documented non-PII ${body.documentedNonPiiInBody}/${body.totalExpectedDocumentedNonPii}`
+  );
 }
 
 async function main(): Promise<void> {
@@ -105,6 +115,8 @@ async function main(): Promise<void> {
   // transient Worker failure produce the same symptom (fewer findings than expected) and must not be
   // conflated. Any failure anywhere in the run invalidates the whole run for that purpose.
   const failedRepos: string[] = [];
+  const bodyResults: Record<string, { layer1: PolicyBodyScore; layer2: PolicyBodyScore }> = {};
+  const llmFailedRepos: string[] = [];
 
   for (const repo of manifest.repos) {
     console.error(`\n=== ${repo.name} (${repo.pinnedSha.slice(0, 12)}) ===`);
@@ -147,18 +159,28 @@ async function main(): Promise<void> {
       }
     }
 
+    const layer1Body = scorePolicyBody(scoredFindings, expected);
+    printPolicyBody("Layer 1 only", layer1Body);
+
+    // Detection recall above is unchanged by Layer 2 (it only attaches llmResolution); what Layer 2
+    // changes is what reaches the policy body, so that is what is compared.
     if (withLlm) {
       const combinedFindings = await resolveWithLayer2(scoredFindings);
-      if (combinedFindings) {
-        const combinedScore = scoreCorpus(repo.name, combinedFindings, expected);
+      // A failed API call leaves its items "unresolved", which reads exactly like a model that
+      // resolved nothing. Like a protected-logic failure, it invalidates the comparison.
+      const apiFailures = combinedFindings?.filter((f) => f.llmResolution?.reason?.startsWith("API request failed")) ?? [];
+      if (apiFailures.length > 0) {
+        console.error(`  Layer 2 API call(s) failed for ${apiFailures.length} item(s); first: ${apiFailures[0].llmResolution?.reason?.slice(0, 160)}`);
+        llmFailedRepos.push(repo.name);
+      } else if (combinedFindings) {
+        const combinedBody = scorePolicyBody(combinedFindings, expected);
+        printPolicyBody("Layer 1 + 2", combinedBody);
         console.error(
-          `  [Layer 1 + 2]  recall of real PII: ${combinedScore.matchedRealPii}/${combinedScore.totalExpectedRealPii} = ${(combinedScore.recallRealPii * 100).toFixed(0)}%`
+          `  Layer 2 on ${combinedBody.ambiguous} ambiguous item(s): ${combinedBody.resolved} resolved, ${combinedBody.declined} declined, ` +
+            `${combinedBody.unresolved} unresolved. Of the resolved: ${combinedBody.resolvedMatchingRealPii} match real PII, ` +
+            `${combinedBody.resolvedMatchingDocumentedNonPii} match documented non-PII, ${combinedBody.resolvedUnverified} not hand-verified.`
         );
-        if (combinedScore.matchedRealPii !== score.matchedRealPii) {
-          console.error(
-            `  Layer 2 changed real-PII recall for this repo: ${score.matchedRealPii} -> ${combinedScore.matchedRealPii} of ${score.totalExpectedRealPii} expected entries matched.`
-          );
-        }
+        bodyResults[repo.name] = { layer1: layer1Body, layer2: combinedBody };
       }
     }
 
@@ -181,6 +203,20 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (llmFailedRepos.length > 0) {
+    console.error(
+      `\nLAYER 2 COMPARISON INVALID: Anthropic API calls failed for ${llmFailedRepos.join(", ")} (see above). ` +
+        `No Layer 1 + 2 numbers are reported for those repos. Check ANTHROPIC_API_KEY and re-run.`
+    );
+    process.exitCode = 1;
+  }
+
+  const summaryPath = process.env.CORPUS_SUMMARY_PATH;
+  if (summaryPath && Object.keys(bodyResults).length > 0) {
+    writeFileSync(summaryPath, JSON.stringify(bodyResults, null, 2) + "\n");
+    console.error(`\nLayer 1 vs Layer 1 + 2 summary written to ${summaryPath}`);
+  }
+
   if (updateBaseline) {
     const baseline = Object.fromEntries(Object.entries(results).map(([name, r]) => [name, { recallRealPii: r.recallRealPii }]));
     writeFileSync(BASELINE_PATH, JSON.stringify(baseline, null, 2) + "\n");
@@ -192,7 +228,7 @@ async function main(): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  console.error("\nOK");
+  console.error(process.exitCode ? "\nLayer 1 OK; Layer 2 comparison invalid (above)." : "\nOK");
 }
 
 main().catch((err: unknown) => {
